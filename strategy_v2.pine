@@ -1,0 +1,102 @@
+//@version=5
+strategy("MM Liquidity Sweep + Absorption v2 (TP/SL/BE)", overlay=true,
+     initial_capital=10000,
+     default_qty_type=strategy.percent_of_equity,
+     default_qty_value=100,
+     commission_type=strategy.commission.percent,
+     commission_value=0.02)
+
+// === 1. DIRECTION TOGGLES ===
+enableLong    = input.bool(true, "Enable LONG (Bull Sweep)", group="Direction")
+enableShort   = input.bool(false, "Enable SHORT (Bear Sweep)", group="Direction")
+
+// === 2. MICROSTRUCTURE SIGNAL PARAMETERS ===
+lookbackBars  = input.int(30, "Liquidity Lookback (1m bars)", minval=5, group="Sweep Signal")
+minSweepPct   = input.float(0.08, "Min Sweep Depth (%)", step=0.01, group="Sweep Signal")
+maxSweepPct   = input.float(0.20, "Max Sweep Depth (%)", step=0.01, group="Sweep Signal")
+useAbsorption = input.bool(true, "Enable Absorption Filter (Delta Proxy)", group="Sweep Signal")
+
+// === 3. RISK & EXECUTION CONTROLS ===
+useSL         = input.bool(true, "Enable Hard Stop-Loss", group="Risk Management")
+slPct         = input.float(0.35, "Stop-Loss (%)", step=0.05, group="Risk Management")
+useTP         = input.bool(true, "Enable Take-Profit", group="Risk Management")
+tpPct         = input.float(0.35, "Take-Profit (%)", step=0.05, group="Risk Management")
+useBE         = input.bool(true, "Enable Fee-Adjusted Breakeven", group="Risk Management")
+beTriggerPct  = input.float(0.15, "Breakeven Trigger (%)", step=0.01, group="Risk Management")
+beOffsetPct   = input.float(0.04, "Breakeven Lock (%)", step=0.01, group="Risk Management")
+holdBarsLong  = input.int(5, "Time-Stop LONG (1m bars)", minval=1, group="Risk Management")
+holdBarsShort = input.int(15, "Time-Stop SHORT (1m bars)", minval=1, group="Risk Management")
+
+// === LIQUIDITY LEVELS & VOLUME DELTA PROXY ===
+prevLow  = ta.lowest(low[1], lookbackBars)
+prevHigh = ta.highest(high[1], lookbackBars)
+
+barRange = math.max(high - low, syminfo.mintick)
+estDelta = volume * ((close - low) - (high - close)) / barRange
+delta2m  = estDelta + estDelta[1]
+
+// === ENTRY CONDITIONS ===
+bullDepthPct = (prevLow - low) / prevLow * 100.0
+longCond     = enableLong and low < prevLow and close > prevLow and
+               bullDepthPct >= minSweepPct and bullDepthPct <= maxSweepPct and
+               (not useAbsorption or delta2m < 0)
+
+bearDepthPct = (high - prevHigh) / prevHigh * 100.0
+shortCond    = enableShort and high > prevHigh and close < prevHigh and
+               bearDepthPct >= minSweepPct and bearDepthPct <= maxSweepPct and
+               (not useAbsorption or delta2m > 0)
+
+// === POSITION STATE ===
+var int entryBar     = na
+var bool beTriggered = false
+
+if strategy.position_size == 0
+    beTriggered := false
+    if longCond
+        strategy.entry("Bull Sweep", strategy.long)
+        entryBar := bar_index
+    else if shortCond
+        strategy.entry("Bear Sweep", strategy.short)
+        entryBar := bar_index
+
+// === LONG MANAGEMENT ===
+float activeSL = na
+float activeTP = na
+
+if strategy.position_size > 0
+    entryPrice = strategy.position_avg_price
+    if useBE and not beTriggered and high >= entryPrice * (1.0 + beTriggerPct / 100.0)
+        beTriggered := true
+
+    baseSL   = entryPrice * (1.0 - slPct / 100.0)
+    beSL     = entryPrice * (1.0 + beOffsetPct / 100.0)
+    activeSL := useSL ? (beTriggered ? beSL : baseSL) : (beTriggered ? beSL : na)
+    activeTP := useTP ? entryPrice * (1.0 + tpPct / 100.0) : na
+
+    strategy.exit("Exit Long", "Bull Sweep", stop=activeSL, limit=activeTP)
+    if bar_index - entryBar >= holdBarsLong
+        strategy.close("Bull Sweep", comment="Time Exit")
+
+// === SHORT MANAGEMENT ===
+if strategy.position_size < 0
+    entryPrice = strategy.position_avg_price
+    if useBE and not beTriggered and low <= entryPrice * (1.0 - beTriggerPct / 100.0)
+        beTriggered := true
+
+    baseSL   = entryPrice * (1.0 + slPct / 100.0)
+    beSL     = entryPrice * (1.0 - beOffsetPct / 100.0)
+    activeSL := useSL ? (beTriggered ? beSL : baseSL) : (beTriggered ? beSL : na)
+    activeTP := useTP ? entryPrice * (1.0 - tpPct / 100.0) : na
+
+    strategy.exit("Exit Short", "Bear Sweep", stop=activeSL, limit=activeTP)
+    if bar_index - entryBar >= holdBarsShort
+        strategy.close("Bear Sweep", comment="Time Exit")
+
+// === PLOTS ===
+plot(prevLow, title="30m Low", color=color.new(color.green, 40), linewidth=1, style=plot.style_stepline)
+plot(prevHigh, title="30m High", color=color.new(color.red, 40), linewidth=1, style=plot.style_stepline)
+plot(activeSL, title="Stop-Loss / BE", color=color.orange, linewidth=1, style=plot.style_linebr)
+plot(activeTP, title="Take-Profit", color=color.aqua, linewidth=1, style=plot.style_linebr)
+
+plotshape(longCond, title="Bull Sweep", style=shape.triangleup, location=location.belowbar, color=color.lime, size=size.small, text="BUY")
+plotshape(shortCond, title="Bear Sweep", style=shape.triangledown, location=location.abovebar, color=color.red, size=size.small, text="SELL")
